@@ -416,6 +416,7 @@
   <script type="module">
     import * as THREE from 'three';
 
+    const BUILD_REV = 'v13-lines-and-points';
     const STAGES = [
       { name: 'Hydrangea', duration: 2.4 },
       { name: 'Lavender', duration: 2.3 },
@@ -443,7 +444,7 @@
       return 1 - Math.pow(1 - Math.min(1, Math.max(0, x)), 5);
     }
 
-    function createCrispBotanicalSprite() {
+    function createBotanicalDotTexture() {
       const size = 64;
       const canvas = document.createElement('canvas');
       canvas.width = size;
@@ -459,7 +460,7 @@
       return new THREE.CanvasTexture(canvas);
     }
 
-    const botanicalSprite = createCrispBotanicalSprite();
+    const botanicalDotTex = createBotanicalDotTexture();
 
     const container = document.getElementById('canvas-wrap');
     const scene = new THREE.Scene();
@@ -476,50 +477,69 @@
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(renderer.domElement);
 
-    function createPointCollector() {
+    function createCollector() {
       return {
-        positions: [],
-        origins: [],
-        colors: [],
-        delays: []
+        ptPos: [],
+        ptOri: [],
+        ptCol: [],
+        ptDel: [],
+        lnPos: [],
+        lnOri: [],
+        lnCol: [],
+        lnDel: []
       };
     }
 
-    function addDot(b, x, y, z, ox, oy, oz, r, g, bCol, delay) {
-      b.positions.push(x, y, z);
-      b.origins.push(ox, oy, oz);
-      b.colors.push(r, g, bCol);
-      b.delays.push(delay);
+    function pushDot(b, x, y, z, ox, oy, oz, r, g, bCol, delay) {
+      b.ptPos.push(x, y, z);
+      b.ptOri.push(ox, oy, oz);
+      b.ptCol.push(r, g, bCol);
+      b.ptDel.push(delay);
+    }
+
+    function pushSegment(b, x1, y1, z1, x2, y2, z2, ox, oy, oz, c1, c2, delay) {
+      b.lnPos.push(x1, y1, z1, x2, y2, z2);
+      b.lnOri.push(ox, oy, oz, ox, oy, oz);
+      b.lnCol.push(c1[0], c1[1], c1[2], c2[0], c2[1], c2[2]);
+      b.lnDel.push(delay, delay);
     }
 
     /**
-     * Trace a smooth 3D curve made of micro-points (used for stems, stamens,
-     * feathery petal hairs, and leaf veins).
+     * Traces a quadratic Bezier curve as connected line segments AND fine micro-dots.
      */
-    function addFilamentCurve(b, rand, startVec, ctrlVec, endVec, ox, oy, oz, steps, spread, colorAtT, baseDelay, spanDelay = 0.25) {
+    function addCurve(b, rand, p0, p1, p2, ox, oy, oz, steps, jitter, colorFn, baseDelay, spanDelay = 0.25, withDots = true) {
+      let prev = null;
       for (let i = 0; i <= steps; i++) {
         const t = i / steps;
         const inv = 1 - t;
-        const cx = inv * inv * startVec.x + 2 * inv * t * ctrlVec.x + t * t * endVec.x;
-        const cy = inv * inv * startVec.y + 2 * inv * t * ctrlVec.y + t * t * endVec.y;
-        const cz = inv * inv * startVec.z + 2 * inv * t * ctrlVec.z + t * t * endVec.z;
+        const bx = inv * inv * p0.x + 2 * inv * t * p1.x + t * t * p2.x;
+        const by = inv * inv * p0.y + 2 * inv * t * p1.y + t * t * p2.y;
+        const bz = inv * inv * p0.z + 2 * inv * t * p1.z + t * t * p2.z;
 
-        const c = colorAtT(t, rand);
-        const jx = (rand() - 0.5) * spread;
-        const jy = (rand() - 0.5) * spread;
-        const jz = (rand() - 0.5) * spread;
+        const jx = (rand() - 0.5) * jitter;
+        const jy = (rand() - 0.5) * jitter;
+        const jz = (rand() - 0.5) * jitter;
+        const cur = new THREE.Vector3(bx + jx, by + jy, bz + jz);
+        const col = colorFn(t, rand);
+        const d = baseDelay + t * spanDelay;
 
-        addDot(b, cx + jx, cy + jy, cz + jz, ox, oy, oz, c[0], c[1], c[2], baseDelay + t * spanDelay);
+        if (prev) {
+          pushSegment(b, prev.x, prev.y, prev.z, cur.x, cur.y, cur.z, ox, oy, oz, col, col, d);
+        }
+        if (withDots) {
+          pushDot(b, cur.x, cur.y, cur.z, ox, oy, oz, col[0], col[1], col[2], d);
+        }
+        prev = cur;
       }
     }
 
     /**
-     * Builds a dense, detailed petal with:
-     * - Fine longitudinal & crosswise botanical grain points
-     * - Feathery edge hairs radiating outward/upward along both sides
-     * - Optional dark speckles in the inner throat (for lilies)
+     * Builds a rich botanical petal with:
+     * - Dense point surface + subtle vein/contour lines
+     * - Crisp hair-lines extending out from petal margins & pointed tips
+     * - Dark speckles in the throat for lilies
      */
-    function addDetailedPetal(b, rand, opts) {
+    function addPetal(b, rand, opts) {
       const {
         originX, originY, originZ,
         ox, oy, oz,
@@ -530,29 +550,28 @@
         maxWidth,
         archOut = 0.16,
         cupDepth = 0.045,
-        pointedTip = 0.35,
+        pointedTip = 0.4,
         stepsS = 24,
         stepsW = 14,
         baseDelay = 0.2,
         colorFn,
-        hairDensity = 0.75,
-        hairLengthScale = 1.0,
-        speckleChance = 0
+        hairRate = 0.72,
+        hairScale = 1.0,
+        speckleRate = 0
       } = opts;
 
       const frame = new THREE.Euler(tiltFromUp, azimuth, roll, 'YXZ');
 
       for (let is = 0; is <= stepsS; is++) {
         const s = is / stepsS;
-        // Tapered botanical petal outline with optional pointed tip
         const baseCurve = Math.sin(s * Math.PI * 0.92 + 0.06);
         const tipTaper = Math.pow(Math.max(0.02, 1 - Math.pow(s, 1.65)), pointedTip);
         const halfW = maxWidth * 0.5 * baseCurve * tipTaper;
 
         for (let iw = 0; iw <= stepsW; iw++) {
           const wNorm = (iw / stepsW) * 2 - 1;
-          const jW = (rand() - 0.5) * (maxWidth / Math.max(1, stepsW)) * 0.7;
-          const jS = (rand() - 0.5) * (length / Math.max(1, stepsS)) * 0.6;
+          const jW = (rand() - 0.5) * (maxWidth / Math.max(1, stepsW)) * 0.72;
+          const jS = (rand() - 0.5) * (length / Math.max(1, stepsS)) * 0.62;
 
           const sJ = Math.min(1, Math.max(0, s + jS / Math.max(0.01, length)));
           const localX = wNorm * halfW + jW;
@@ -566,84 +585,75 @@
           const wy = originY + pt.y;
           const wz = originZ + pt.z;
 
-          const edgeFactor = Math.abs(wNorm);
-          const col = colorFn(sJ, edgeFactor, rand);
+          const edgeDist = Math.abs(wNorm);
+          const col = colorFn(sJ, edgeDist, rand);
 
-          if (speckleChance > 0 && sJ > 0.14 && sJ < 0.74 && edgeFactor < 0.52 && rand() < speckleChance) {
-            addDot(b, wx, wy, wz, ox, oy, oz, 0.13, 0.012, 0.035, baseDelay + sJ * 0.25);
+          if (speckleRate > 0 && sJ > 0.14 && sJ < 0.74 && edgeDist < 0.52 && rand() < speckleRate) {
+            pushDot(b, wx, wy, wz, ox, oy, oz, 0.13, 0.01, 0.03, baseDelay + sJ * 0.25);
           } else {
-            addDot(b, wx, wy, wz, ox, oy, oz, col[0], col[1], col[2], baseDelay + sJ * 0.25);
+            pushDot(b, wx, wy, wz, ox, oy, oz, col[0], col[1], col[2], baseDelay + sJ * 0.25);
           }
 
-          // Extra fill point slightly offset for rich density on mobile screens
-          if (rand() < 0.45) {
-            addDot(
+          if (rand() < 0.42) {
+            pushDot(
               b,
               wx + (rand() - 0.5) * 0.012,
               wy + (rand() - 0.5) * 0.012,
               wz + (rand() - 0.5) * 0.012,
               ox, oy, oz,
-              col[0] * 0.96, col[1] * 0.96, col[2] * 0.96,
+              col[0] * 0.95, col[1] * 0.95, col[2] * 0.95,
               baseDelay + sJ * 0.25
             );
           }
 
-          // Fine feathery hairs along the petal edges & tip
-          const isMargin = (edgeFactor > 0.85 && sJ > 0.14) || (sJ > 0.88 && edgeFactor < 0.85);
-          if (isMargin && hairDensity > 0 && rand() < hairDensity) {
-            const hLen = (0.045 + rand() * 0.065) * hairLengthScale;
+          // Fine hair-lines along the edges & tip (characteristic of @TOHA.DID blooms)
+          const isEdgeOrTip = (edgeDist > 0.85 && sJ > 0.14) || (sJ > 0.9 && edgeDist < 0.85);
+          if (isEdgeOrTip && hairRate > 0 && rand() < hairRate) {
+            const hLen = (0.05 + rand() * 0.075) * hairScale;
             const sideSign = wNorm >= 0 ? 1 : -1;
-            const hStart = new THREE.Vector3(localX, localY, localZ);
-            const hMid = new THREE.Vector3(
+            const v0 = new THREE.Vector3(localX, localY, localZ).applyEuler(frame);
+            const v1 = new THREE.Vector3(
               localX + sideSign * hLen * 0.55,
-              localY + hLen * 0.35 + (sJ > 0.88 ? hLen * 0.35 : 0),
-              localZ + (rand() - 0.5) * hLen * 0.35
-            );
-            const hEnd = new THREE.Vector3(
+              localY + hLen * 0.35 + (sJ > 0.9 ? hLen * 0.35 : 0),
+              localZ + (rand() - 0.5) * hLen * 0.3
+            ).applyEuler(frame);
+            const v2 = new THREE.Vector3(
               localX + sideSign * hLen,
-              localY + hLen * 0.65 + (sJ > 0.88 ? hLen * 0.45 : 0),
-              localZ + (rand() - 0.5) * hLen * 0.55
-            );
+              localY + hLen * 0.65 + (sJ > 0.9 ? hLen * 0.45 : 0),
+              localZ + (rand() - 0.5) * hLen * 0.5
+            ).applyEuler(frame);
 
-            hStart.applyEuler(frame);
-            hMid.applyEuler(frame);
-            hEnd.applyEuler(frame);
-
-            const hairCol = (t) => [
-              Math.min(1.0, col[0] * (1 - t * 0.35) + t * 0.48),
-              Math.min(1.0, col[1] * (1 - t * 0.35) + t * 0.44),
-              Math.min(1.0, col[2] * (1 - t * 0.35) + t * 0.48)
+            const hCol = [
+              Math.min(1.0, col[0] * 0.62 + 0.42),
+              Math.min(1.0, col[1] * 0.62 + 0.4),
+              Math.min(1.0, col[2] * 0.62 + 0.42)
             ];
 
-            addFilamentCurve(
-              b, rand,
-              new THREE.Vector3(originX + hStart.x, originY + hStart.y, originZ + hStart.z),
-              new THREE.Vector3(originX + hMid.x, originY + hMid.y, originZ + hMid.z),
-              new THREE.Vector3(originX + hEnd.x, originY + hEnd.y, originZ + hEnd.z),
-              ox, oy, oz,
-              5, 0.004, hairCol,
-              baseDelay + sJ * 0.25 + 0.03, 0.06
+            pushSegment(
+              b,
+              originX + v0.x, originY + v0.y, originZ + v0.z,
+              originX + v1.x, originY + v1.y, originZ + v1.z,
+              ox, oy, oz, hCol, hCol, baseDelay + sJ * 0.25 + 0.03
             );
+            pushSegment(
+              b,
+              originX + v1.x, originY + v1.y, originZ + v1.z,
+              originX + v2.x, originY + v2.y, originZ + v2.z,
+              ox, oy, oz, hCol, hCol, baseDelay + sJ * 0.25 + 0.05
+            );
+            pushDot(b, originX + v2.x, originY + v2.y, originZ + v2.z, ox, oy, oz, hCol[0], hCol[1], hCol[2], baseDelay + sJ * 0.25 + 0.05);
           }
         }
       }
     }
 
-    /**
-     * Builds a dense multi-strand botanical stem with optional bouquet tie gathering
-     * and leaves.
-     */
-    function addBotanicalStem(b, rand, topX, topY, topZ, botX, botY, botZ, tie = null, strands = 14, radius = 0.024, leafCount = 2) {
-      const ox = botX;
-      const oy = botY;
-      const oz = botZ;
+    function addStem(b, rand, topX, topY, topZ, botX, botY, botZ, tie = null, strands = 12, radius = 0.022, leaves = 2) {
+      const tightBotX = tie ? THREE.MathUtils.lerp(tie.x, botX, 0.24) : botX;
+      const tightBotZ = tie ? THREE.MathUtils.lerp(tie.z, botZ, 0.24) : botZ;
 
-      const tightBotX = tie ? THREE.MathUtils.lerp(tie.x, botX, 0.25) : botX;
-      const tightBotZ = tie ? THREE.MathUtils.lerp(tie.z, botZ, 0.25) : botZ;
-
-      const startPt = new THREE.Vector3(tightBotX, botY, tightBotZ);
-      const endPt = new THREE.Vector3(topX, topY, topZ);
-      const ctrlPt = tie
+      const p0 = new THREE.Vector3(tightBotX, botY, tightBotZ);
+      const p2 = new THREE.Vector3(topX, topY, topZ);
+      const p1 = tie
         ? new THREE.Vector3(
             THREE.MathUtils.lerp(tie.x, topX, 0.45),
             THREE.MathUtils.lerp(tie.y, topY, 0.42),
@@ -661,30 +671,26 @@
         const dx = Math.cos(ang) * rOff;
         const dz = Math.sin(ang) * rOff;
 
-        addFilamentCurve(
+        addCurve(
           b, rand,
-          new THREE.Vector3(startPt.x + dx * 0.8, startPt.y, startPt.z + dz * 0.8),
-          new THREE.Vector3(ctrlPt.x + dx, ctrlPt.y, ctrlPt.z + dz),
-          new THREE.Vector3(endPt.x + dx * 0.5, endPt.y, endPt.z + dz * 0.5),
-          ox, oy, oz,
-          24, 0.005,
-          (t, rng) => [
-            0.1 + rng() * 0.05,
-            0.38 + t * 0.2 + rng() * 0.1,
-            0.09 + rng() * 0.04
-          ],
-          0.02, 0.22
+          new THREE.Vector3(p0.x + dx * 0.8, p0.y, p0.z + dz * 0.8),
+          new THREE.Vector3(p1.x + dx, p1.y, p1.z + dz),
+          new THREE.Vector3(p2.x + dx * 0.5, p2.y, p2.z + dz * 0.5),
+          botX, botY, botZ,
+          22, 0.004,
+          (t, rng) => [0.1 + rng() * 0.05, 0.38 + t * 0.2 + rng() * 0.1, 0.09 + rng() * 0.04],
+          0.02, 0.22, st % 2 === 0
         );
       }
 
-      for (let l = 0; l < leafCount; l++) {
+      for (let l = 0; l < leaves; l++) {
         const lt = 0.28 + l * 0.17;
         const inv = 1 - lt;
-        const lx = inv * inv * startPt.x + 2 * inv * lt * ctrlPt.x + lt * lt * endPt.x;
-        const ly = inv * inv * startPt.y + 2 * inv * lt * ctrlPt.y + lt * lt * endPt.y;
-        const lz = inv * inv * startPt.z + 2 * inv * lt * ctrlPt.z + lt * lt * endPt.z;
+        const lx = inv * inv * p0.x + 2 * inv * lt * p1.x + lt * lt * p2.x;
+        const ly = inv * inv * p0.y + 2 * inv * lt * p1.y + lt * lt * p2.y;
+        const lz = inv * inv * p0.z + 2 * inv * lt * p1.z + lt * lt * p2.z;
 
-        addDetailedPetal(b, rand, {
+        addPetal(b, rand, {
           originX: lx, originY: ly, originZ: lz,
           ox: lx, oy: ly - 0.15, oz: lz,
           azimuth: l % 2 === 0 ? Math.PI * 0.42 : -Math.PI * 0.42,
@@ -697,33 +703,28 @@
           pointedTip: 0.55,
           stepsS: 12,
           stepsW: 6,
-          hairDensity: 0.45,
-          hairLengthScale: 0.65,
+          hairRate: 0.4,
+          hairScale: 0.65,
           baseDelay: 0.14 + l * 0.07,
-          colorFn: (s, _e, rng) => [
-            0.11,
-            0.42 + s * 0.16 + (rng() - 0.5) * 0.06,
-            0.1
-          ]
+          colorFn: (s, _e, rng) => [0.11, 0.42 + s * 0.16 + (rng() - 0.5) * 0.06, 0.1]
         });
       }
     }
 
     function buildHydrangea(offsetX = 0, offsetY = 0, offsetZ = 0, scale = 1, tie = null) {
       const rand = mulberry32(101);
-      const b = createPointCollector();
-
+      const b = createCollector();
       const stems = [
         { tx: -0.22, ty: 0.55, tz: 0.05, bx: -0.02 },
         { tx: 0.24, ty: 0.48, tz: -0.05, bx: 0.02 },
         { tx: 0.02, ty: 0.82, tz: 0.08, bx: 0.0 }
       ];
       stems.forEach((s) => {
-        addBotanicalStem(
+        addStem(
           b, rand,
           offsetX + s.tx * scale, offsetY + s.ty * scale, offsetZ + s.tz * scale,
           offsetX + s.bx * scale, offsetY - 1.55 * scale, offsetZ,
-          tie, 14, 0.022 * scale, 1
+          tie, 12, 0.021 * scale, 1
         );
       });
 
@@ -745,7 +746,7 @@
 
           const isBlue = cl.mode === 'blue' || (cl.mode === 'mixed' && i % 2 === 0);
           for (let p = 0; p < 4; p++) {
-            addDetailedPetal(b, rand, {
+            addPetal(b, rand, {
               originX: fx, originY: fy, originZ: fz,
               ox: fx, oy: fy - 0.22 * scale, oz: fz,
               azimuth: theta + (p / 4) * Math.PI * 2,
@@ -757,8 +758,8 @@
               pointedTip: 0.25,
               stepsS: 6,
               stepsW: 4,
-              hairDensity: 0.45,
-              hairLengthScale: 0.55,
+              hairRate: 0.45,
+              hairScale: 0.55,
               baseDelay: 0.2 + cIdx * 0.06 + (i / florets) * 0.2,
               colorFn: (s, edge) => isBlue
                 ? [0.2 + s * 0.32 + edge * 0.12, 0.56 + s * 0.26, 0.92 + s * 0.07]
@@ -773,13 +774,13 @@
 
     function buildLavender(offsetX = 0, offsetY = 0, offsetZ = 0, scale = 1, tie = null) {
       const rand = mulberry32(202);
-      const b = createPointCollector();
+      const b = createCollector();
       const spikes = [-0.36, -0.18, 0.0, 0.18, 0.36];
 
       spikes.forEach((sx, idx) => {
         const topY = 1.38 - Math.abs(sx) * 0.38;
         const topX = sx * 1.04;
-        addBotanicalStem(
+        addStem(
           b, rand,
           offsetX + topX * scale, offsetY + topY * scale, offsetZ,
           offsetX + sx * 0.12 * scale, offsetY - 1.55 * scale, offsetZ,
@@ -799,7 +800,7 @@
             const fz = offsetZ + Math.sin(ang) * rad;
 
             for (let p = 0; p < 4; p++) {
-              addDetailedPetal(b, rand, {
+              addPetal(b, rand, {
                 originX: fx, originY: yPos, originZ: fz,
                 ox: fx, oy: yPos - 0.18 * scale, oz: fz,
                 azimuth: ang + (p / 4) * Math.PI * 2,
@@ -811,8 +812,8 @@
                 pointedTip: 0.3,
                 stepsS: 6,
                 stepsW: 4,
-                hairDensity: 0.75,
-                hairLengthScale: 0.8,
+                hairRate: 0.75,
+                hairScale: 0.85,
                 baseDelay: 0.18 + frac * 0.3 + idx * 0.03,
                 colorFn: (s, edge, rng) => [
                   0.52 + s * 0.24 + edge * 0.08 + (rng() - 0.5) * 0.07,
@@ -830,7 +831,7 @@
 
     function buildSunflower(offsetX = 0, offsetY = 0, offsetZ = 0, scale = 1, tie = null) {
       const rand = mulberry32(303);
-      const b = createPointCollector();
+      const b = createCollector();
 
       const heads = [
         { cx: -0.3, cy: 0.34, cz: -0.06, r: 0.44 },
@@ -843,21 +844,20 @@
         const hy = offsetY + h.cy * scale;
         const hz = offsetZ + h.cz * scale;
 
-        addBotanicalStem(
+        addStem(
           b, rand,
           hx, hy, hz,
           offsetX + h.cx * 0.08 * scale, offsetY - 1.55 * scale, offsetZ,
-          tie, 16, 0.024 * scale, 2
+          tie, 14, 0.022 * scale, 2
         );
 
-        // Two dense crowns of pointed golden-orange petals
         const layers = 2;
         for (let l = 0; l < layers; l++) {
           const petalCount = l === 0 ? 36 : 28;
           const pLen = h.r * (l === 0 ? 0.96 : 0.78) * scale;
           for (let p = 0; p < petalCount; p++) {
             const ang = (p / petalCount) * Math.PI * 2 + l * 0.11;
-            addDetailedPetal(b, rand, {
+            addPetal(b, rand, {
               originX: hx + Math.cos(ang) * h.r * 0.24 * scale,
               originY: hy + 0.03 * scale,
               originZ: hz + Math.sin(ang) * h.r * 0.24 * scale,
@@ -871,8 +871,8 @@
               pointedTip: 0.65,
               stepsS: 16,
               stepsW: 7,
-              hairDensity: 0.55,
-              hairLengthScale: 0.7,
+              hairRate: 0.55,
+              hairScale: 0.7,
               baseDelay: 0.2 + hIdx * 0.07 + l * 0.06,
               colorFn: (s, edge) => [
                 1.0,
@@ -883,7 +883,6 @@
           }
         }
 
-        // Dense domed seed center with amber-gold outer ring
         const discRad = h.r * 0.35 * scale;
         const seeds = 320;
         for (let i = 0; i < seeds; i++) {
@@ -896,7 +895,7 @@
           const sz = hz + Math.sin(theta) * rad;
 
           const isAmberRing = rNorm > 0.76;
-          addDot(
+          pushDot(
             b, sx, sy, sz, hx, hy, hz,
             isAmberRing ? 0.78 + rand() * 0.2 : 0.22 + rand() * 0.16,
             isAmberRing ? 0.38 + rand() * 0.2 : 0.1 + rand() * 0.08,
@@ -911,7 +910,7 @@
 
     function buildSpiderLily(offsetX = 0, offsetY = 0, offsetZ = 0, scale = 1, tie = null) {
       const rand = mulberry32(404);
-      const b = createPointCollector();
+      const b = createCollector();
 
       const centers = [
         { x: -0.35, y: 0.45, z: 0.0 },
@@ -924,16 +923,16 @@
         const cy = offsetY + c.y * scale;
         const cz = offsetZ + c.z * scale;
 
-        addBotanicalStem(
+        addStem(
           b, rand,
           cx, cy, cz,
           offsetX + c.x * 0.1 * scale, offsetY - 1.55 * scale, offsetZ,
-          tie, 12, 0.019 * scale, 1
+          tie, 11, 0.019 * scale, 1
         );
 
         for (let p = 0; p < 6; p++) {
           const ang = (p / 6) * Math.PI * 2 + idx * 0.35;
-          addDetailedPetal(b, rand, {
+          addPetal(b, rand, {
             originX: cx, originY: cy, originZ: cz,
             ox: cx, oy: cy, oz: cz,
             azimuth: ang,
@@ -945,14 +944,13 @@
             pointedTip: 0.45,
             stepsS: 18,
             stepsW: 5,
-            hairDensity: 0.65,
-            hairLengthScale: 0.85,
+            hairRate: 0.65,
+            hairScale: 0.85,
             baseDelay: 0.18 + idx * 0.06,
             colorFn: (s) => [0.96, 0.05 + s * 0.08, 0.12 + s * 0.08]
           });
         }
 
-        // Sweeping spider-lily stamens with bright coral-orange tips
         for (let st = 0; st < 16; st++) {
           const ang = (st / 16) * Math.PI * 2 + 0.2;
           const len = (0.78 + rand() * 0.38) * scale;
@@ -960,15 +958,15 @@
           const rEnd = len * Math.cos(elev * 0.5);
           const yEnd = len * Math.sin(elev * 0.6) - 0.22 * scale;
 
-          addFilamentCurve(
+          addCurve(
             b, rand,
             new THREE.Vector3(cx, cy, cz),
             new THREE.Vector3(cx + Math.cos(ang) * rEnd * 0.5, cy + yEnd * 0.72, cz + Math.sin(ang) * rEnd * 0.5),
             new THREE.Vector3(cx + Math.cos(ang) * rEnd, cy + yEnd, cz + Math.sin(ang) * rEnd),
             cx, cy, cz,
-            22, 0.004,
+            20, 0.003,
             (t) => t > 0.88 ? [1.0, 0.38, 0.2] : [0.92, 0.06, 0.12],
-            0.25 + idx * 0.06, 0.32
+            0.25 + idx * 0.06, 0.32, true
           );
         }
       });
@@ -978,7 +976,7 @@
 
     function buildRoses(offsetX = 0, offsetY = 0, offsetZ = 0, scale = 1, tie = null) {
       const rand = mulberry32(505);
-      const b = createPointCollector();
+      const b = createCollector();
 
       const roses = [
         { cx: -0.32, cy: 0.42, cz: 0.12, rad: 0.44, tone: 'crimson' },
@@ -991,11 +989,11 @@
         const ry = offsetY + rs.cy * scale;
         const rz = offsetZ + rs.cz * scale;
 
-        addBotanicalStem(
+        addStem(
           b, rand,
           rx, ry, rz,
           offsetX + rs.cx * 0.08 * scale, offsetY - 1.55 * scale, offsetZ,
-          tie, 16, 0.022 * scale, 2
+          tie, 14, 0.022 * scale, 2
         );
 
         const shells = 7;
@@ -1006,7 +1004,7 @@
 
           for (let p = 0; p < count; p++) {
             const ang = (p / count) * Math.PI * 2 + sh * 0.72;
-            addDetailedPetal(b, rand, {
+            addPetal(b, rand, {
               originX: rx + Math.cos(ang) * rShell * 0.2,
               originY: ry + (1 - sFrac) * 0.16 * scale,
               originZ: rz + Math.sin(ang) * rShell * 0.2,
@@ -1020,8 +1018,8 @@
               pointedTip: 0.2,
               stepsS: 14,
               stepsW: 8,
-              hairDensity: 0.75,
-              hairLengthScale: 0.85,
+              hairRate: 0.75,
+              hairScale: 0.85,
               baseDelay: 0.18 + rIdx * 0.06 + sFrac * 0.3,
               colorFn: (s, edge) => {
                 if (rs.tone === 'pink') {
@@ -1041,10 +1039,9 @@
           }
         }
 
-        // Golden-yellow center detail inside the rose
         for (let c = 0; c < 18; c++) {
           const cAng = (c / 18) * Math.PI * 2;
-          addDot(
+          pushDot(
             b,
             rx + Math.cos(cAng) * 0.045 * scale,
             ry + 0.14 * scale,
@@ -1061,7 +1058,7 @@
 
     function buildRedLily(offsetX = 0, offsetY = 0, offsetZ = 0, scale = 1, tie = null) {
       const rand = mulberry32(606);
-      const b = createPointCollector();
+      const b = createCollector();
 
       const blooms = [
         { cx: -0.42, cy: 0.16, cz: 0.05, sc: 0.74 },
@@ -1073,16 +1070,16 @@
         const by = offsetY + bl.cy * scale;
         const bz = offsetZ + bl.cz * scale;
 
-        addBotanicalStem(
+        addStem(
           b, rand,
           bx, by, bz,
           offsetX + bl.cx * 0.08 * scale, offsetY - 1.55 * scale, offsetZ,
-          tie, 16, 0.022 * scale, 2
+          tie, 14, 0.022 * scale, 2
         );
 
         for (let p = 0; p < 6; p++) {
           const ang = (p / 6) * Math.PI * 2 + bIdx * 0.45;
-          addDetailedPetal(b, rand, {
+          addPetal(b, rand, {
             originX: bx, originY: by, originZ: bz,
             ox: bx, oy: by - 0.14 * scale, oz: bz,
             azimuth: ang,
@@ -1094,9 +1091,9 @@
             pointedTip: 0.55,
             stepsS: 22,
             stepsW: 12,
-            hairDensity: 0.95,
-            hairLengthScale: 1.15,
-            speckleChance: 0.15,
+            hairRate: 0.95,
+            hairScale: 1.15,
+            speckleRate: 0.15,
             baseDelay: 0.18 + bIdx * 0.08,
             colorFn: (s, edge) => [
               0.94 + edge * 0.05,
@@ -1106,19 +1103,18 @@
           });
         }
 
-        // Lily stamens with golden-amber anthers
         for (let st = 0; st < 6; st++) {
           const ang = (st / 6) * Math.PI * 2 + 0.26;
           const len = 0.5 * bl.sc * scale;
-          addFilamentCurve(
+          addCurve(
             b, rand,
             new THREE.Vector3(bx, by, bz),
             new THREE.Vector3(bx + Math.cos(ang) * len * 0.42, by + len * 0.45, bz + Math.sin(ang) * len * 0.42),
             new THREE.Vector3(bx + Math.cos(ang) * len * 0.76, by + len * 0.64, bz + Math.sin(ang) * len * 0.76),
             bx, by, bz,
-            18, 0.004,
+            16, 0.003,
             (t) => t > 0.84 ? [1.0, 0.52, 0.04] : [0.88, 0.8, 0.2],
-            0.26 + bIdx * 0.08, 0.25
+            0.26 + bIdx * 0.08, 0.25, true
           );
         }
       });
@@ -1127,12 +1123,17 @@
     }
 
     function mergeCollectors(list) {
-      const out = createPointCollector();
+      const out = createCollector();
       list.forEach((item) => {
-        out.positions.push(...item.positions);
-        out.origins.push(...item.origins);
-        out.colors.push(...item.colors);
-        out.delays.push(...item.delays);
+        out.ptPos.push(...item.ptPos);
+        out.ptOri.push(...item.ptOri);
+        out.ptCol.push(...item.ptCol);
+        out.ptDel.push(...item.ptDel);
+
+        out.lnPos.push(...item.lnPos);
+        out.lnOri.push(...item.lnOri);
+        out.lnCol.push(...item.lnCol);
+        out.lnDel.push(...item.lnDel);
       });
       return out;
     }
@@ -1148,36 +1149,70 @@
       ]);
     }
 
-    function createStagePoints(data) {
-      const count = data.positions.length / 3;
-      const geo = new THREE.BufferGeometry();
-      const curPos = new Float32Array(count * 3);
-      const basePos = new Float32Array(data.positions);
-      const originPos = new Float32Array(data.origins);
-      const colors = new Float32Array(data.colors);
-      const delays = new Float32Array(data.delays);
+    function createStageGroup(data) {
+      const grp = new THREE.Group();
 
-      curPos.set(originPos);
-      geo.setAttribute('position', new THREE.BufferAttribute(curPos, 3));
-      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+      let pointsObj = null;
+      if (data.ptPos.length > 0) {
+        const count = data.ptPos.length / 3;
+        const geo = new THREE.BufferGeometry();
+        const curPos = new Float32Array(count * 3);
+        const basePos = new Float32Array(data.ptPos);
+        const originPos = new Float32Array(data.ptOri);
+        const colors = new Float32Array(data.ptCol);
+        const delays = new Float32Array(data.ptDel);
 
-      const mat = new THREE.PointsMaterial({
-        size: isMobile ? 0.042 : 0.034,
-        map: botanicalSprite,
-        vertexColors: true,
-        transparent: true,
-        opacity: 0.95,
-        depthWrite: false,
-        blending: THREE.NormalBlending
-      });
+        curPos.set(originPos);
+        geo.setAttribute('position', new THREE.BufferAttribute(curPos, 3));
+        geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
 
-      const pts = new THREE.Points(geo, mat);
-      pts.userData = { curPos, basePos, originPos, delays, count, geo };
-      return pts;
+        const mat = new THREE.PointsMaterial({
+          size: isMobile ? 0.042 : 0.034,
+          map: botanicalDotTex,
+          vertexColors: true,
+          transparent: true,
+          opacity: 0.95,
+          depthWrite: false,
+          blending: THREE.NormalBlending
+        });
+
+        pointsObj = new THREE.Points(geo, mat);
+        pointsObj.userData = { curPos, basePos, originPos, delays, count, geo };
+        grp.add(pointsObj);
+      }
+
+      let linesObj = null;
+      if (data.lnPos.length > 0) {
+        const count = data.lnPos.length / 3;
+        const lGeo = new THREE.BufferGeometry();
+        const lCur = new Float32Array(count * 3);
+        const lBase = new Float32Array(data.lnPos);
+        const lOri = new Float32Array(data.lnOri);
+        const lCol = new Float32Array(data.lnCol);
+        const lDel = new Float32Array(data.lnDel);
+
+        lCur.set(lOri);
+        lGeo.setAttribute('position', new THREE.BufferAttribute(lCur, 3));
+        lGeo.setAttribute('color', new THREE.BufferAttribute(lCol, 3));
+
+        const lMat = new THREE.LineBasicMaterial({
+          vertexColors: true,
+          transparent: true,
+          opacity: 0.85
+        });
+
+        linesObj = new THREE.LineSegments(lGeo, lMat);
+        linesObj.userData = { curPos: lCur, basePos: lBase, originPos: lOri, delays: lDel, count, geo: lGeo };
+        grp.add(linesObj);
+      }
+
+      grp.userData = { pointsObj, linesObj };
+      return grp;
     }
 
-    function updateStageGrowth(pts, progress, time) {
-      const { curPos, basePos, originPos, delays, count, geo } = pts.userData;
+    function animateBufferSet(obj, progress, time) {
+      if (!obj) return;
+      const { curPos, basePos, originPos, delays, count, geo } = obj.userData;
 
       for (let i = 0; i < count; i++) {
         const d = delays[i];
@@ -1204,6 +1239,11 @@
       geo.attributes.position.needsUpdate = true;
     }
 
+    function updateStageGrowth(grp, progress, time) {
+      animateBufferSet(grp.userData.pointsObj, progress, time);
+      animateBufferSet(grp.userData.linesObj, progress, time);
+    }
+
     const stageBuilders = [
       () => buildHydrangea(),
       () => buildLavender(),
@@ -1214,12 +1254,14 @@
       () => buildMixedBouquet()
     ];
 
-    const stagePoints = stageBuilders.map((fn) => {
-      const pts = createStagePoints(fn());
-      pts.visible = false;
-      scene.add(pts);
-      return pts;
+    const stageGroups = stageBuilders.map((fn) => {
+      const grp = createStageGroup(fn());
+      grp.visible = false;
+      scene.add(grp);
+      return grp;
     });
+
+    window.__SABUU_BLOOM_REV__ = BUILD_REV;
 
     let audioCtx = null;
     let soundEnabled = false;
@@ -1306,10 +1348,10 @@
       dedicationCard.classList.remove('visible');
       setLetterOpen(false);
 
-      stagePoints.forEach((pts, i) => {
-        pts.visible = i === currentStage;
+      stageGroups.forEach((grp, i) => {
+        grp.visible = i === currentStage;
         if (i === currentStage) {
-          updateStageGrowth(pts, 0.01, performance.now() * 0.001);
+          updateStageGrowth(grp, 0.01, performance.now() * 0.001);
         }
       });
 
@@ -1400,9 +1442,9 @@
 
       if (started) {
         stageElapsed += dt;
-        const activePts = stagePoints[currentStage];
+        const activeGrp = stageGroups[currentStage];
         const growProgress = Math.min(1, stageElapsed / 1.45);
-        updateStageGrowth(activePts, growProgress, elapsedSec);
+        updateStageGrowth(activeGrp, growProgress, elapsedSec);
 
         if (autoSequence && currentStage < STAGES.length - 1) {
           if (stageElapsed >= STAGES[currentStage].duration) {
@@ -1422,10 +1464,10 @@
       rotY += (targetRotY - rotY) * 0.08;
       rotX += (targetRotX - rotX) * 0.08;
 
-      stagePoints.forEach((pts) => {
-        if (pts.visible) {
-          pts.rotation.y = rotY;
-          pts.rotation.x = rotX;
+      stageGroups.forEach((grp) => {
+        if (grp.visible) {
+          grp.rotation.y = rotY;
+          grp.rotation.x = rotX;
         }
       });
 
@@ -1445,8 +1487,8 @@
     applyResize();
     const initFraming = getCameraFraming(window.innerWidth / window.innerHeight, false, false);
     camera.position.set(0, initFraming.y, initFraming.z);
-    stagePoints[0].visible = true;
-    updateStageGrowth(stagePoints[0], 1, 0);
+    stageGroups[0].visible = true;
+    updateStageGrowth(stageGroups[0], 1, 0);
     requestAnimationFrame(animate);
   </script>
 </body>
